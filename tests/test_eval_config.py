@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -18,6 +19,7 @@ from inspect_ai._cli.eval import (
     eval_set_command,
     merge_run_config_params,
 )
+from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.background import background_task_group
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
@@ -27,8 +29,10 @@ from inspect_ai.log._file import list_eval_logs, read_eval_log
 from inspect_ai.model import CachePolicy, GenerateConfig, get_model
 from inspect_ai.scorer import includes
 from inspect_ai.solver import (
+    Generate,
     Solver,
     SolverSpec,
+    TaskState,
     chain,
     generate,
     solver,
@@ -1210,8 +1214,8 @@ def eval_config_always_error_solver():
 
 
 @solver
-def cancel_cli_solver():
-    async def solve(state, generate):
+def cancel_cli_solver() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
         tg = background_task_group()
         assert tg is not None
         tg.cancel_scope.cancel()
@@ -1231,124 +1235,101 @@ def cancel_cli_task() -> Task:
     )
 
 
-def test_eval_cli_cancelled_run_exits_nonzero(tmp_path: Path) -> None:
-    """A cancelled run exits non-zero instead of reporting success.
+def _assert_cli_interrupted(result: Result, launches: int) -> None:
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit)
+    if launches:
+        events = [json.loads(line)["event"] for line in result.stdout.splitlines()]
+        assert events == ["launch"] * launches
 
-    Regression test for #4859: the cancelled log was dropped, so the CLI
-    returned exit code 0.
-    """
-    log_dir = tmp_path / "logs"
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_eval_cli_cancelled_run_exits_nonzero(
+    tmp_path: Path, json_output: bool
+) -> None:
+    """Both commands exit non-zero and omit done when a sample is interrupted."""
+    args = ["--json"] if json_output else ["--display", "none"]
     result = run_eval_cli(
         [
             "tests/test_eval_config.py@cancel_cli_task",
             "--model",
             "mockllm/model",
             "--log-dir",
-            log_dir.as_posix(),
-            "--display",
-            "none",
+            tmp_path.as_posix(),
+            *args,
         ]
     )
-
-    assert result.exit_code != 0
-    assert isinstance(result.exception, SystemExit)
-    (log_info,) = list_eval_logs(log_dir.as_posix())
+    _assert_cli_interrupted(result, int(json_output))
+    (log_info,) = list_eval_logs(tmp_path.as_posix())
     assert read_eval_log(log_info).status == "cancelled"
 
+    retry_dir = tmp_path / "retry"
+    retry = run_eval_retry_cli(
+        [log_info.name, "--log-dir", retry_dir.as_posix(), *args]
+    )
+    _assert_cli_interrupted(retry, int(json_output))
+    (retried,) = list_eval_logs(retry_dir.as_posix())
+    assert read_eval_log(retried).status == "cancelled"
 
-def test_eval_retry_cli_cancelled_run_exits_nonzero(tmp_path: Path) -> None:
-    """A retry that returns a cancelled log exits non-zero."""
-    log_dir = tmp_path / "logs"
-    first = run_eval_cli(
+
+@pytest.mark.parametrize("stage", ["before_first", "after_first", "before_second"])
+def test_retry_cli_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A run can be interrupted with only successful logs, or none at all."""
+    from inspect_ai.hooks import _hooks
+
+    seed = run_eval_cli(
         [
-            "tests/test_eval_config.py@cancel_cli_task",
+            "tests/test_eval_config.py@eval_config_error_flags_task",
             "--model",
             "mockllm/model",
             "--log-dir",
-            log_dir.as_posix(),
+            tmp_path.as_posix(),
             "--display",
             "none",
         ]
     )
-    assert first.exit_code != 0
-    (log_info,) = list_eval_logs(log_dir.as_posix())
-    log = read_eval_log(log_info)
-    assert log.status == "cancelled"
+    assert_cli_success(seed)
+    (log_info,) = list_eval_logs(tmp_path.as_posix())
+    assert read_eval_log(log_info).status == "success"
 
-    with patch.object(cli_eval, "eval_retry", return_value=[log]):
-        result = run_eval_retry_cli(
-            [
-                log_info.name,
-                "--log-dir",
-                log_dir.as_posix(),
-                "--display",
-                "none",
-            ]
-        )
+    starts = 0
+    log_start = TaskLogger.log_start
+    task_end = _hooks.emit_task_end
 
-    assert result.exit_code != 0
-    assert isinstance(result.exception, SystemExit)
+    async def interrupt() -> None:
+        tg = background_task_group()
+        assert tg is not None
+        tg.cancel_scope.cancel()
+        await anyio.sleep_forever()
 
+    async def start(logger: TaskLogger, *args: Any, **kwargs: Any) -> None:
+        nonlocal starts
+        starts += 1
+        if (stage == "before_first" and starts == 1) or (
+            stage == "before_second" and starts == 2
+        ):
+            await interrupt()
+        await log_start(logger, *args, **kwargs)
 
-def test_eval_cli_cancelled_run_json_exits_nonzero_without_done(
-    tmp_path: Path,
-) -> None:
-    """`inspect eval --json` emits no `done` record and exits non-zero on cancel."""
-    log_dir = tmp_path / "logs"
-    result = run_eval_cli(
-        [
-            "tests/test_eval_config.py@cancel_cli_task",
-            "--model",
-            "mockllm/model",
-            "--log-dir",
-            log_dir.as_posix(),
-            "--json",
-        ]
+    async def end(*args: Any, **kwargs: Any) -> None:
+        await task_end(*args, **kwargs)
+        if stage == "after_first" and starts == 1:
+            await interrupt()
+
+    monkeypatch.setattr(TaskLogger, "log_start", start)
+    monkeypatch.setattr(_hooks, "emit_task_end", end)
+    retry_dir = tmp_path / "retry"
+    result = run_eval_retry_cli(
+        [log_info.name, log_info.name, "--log-dir", retry_dir.as_posix(), "--json"]
     )
-
-    assert result.exit_code != 0
-    assert isinstance(result.exception, SystemExit)
-    assert '"event": "done"' not in result.output
-    assert '"event": "done"' not in result.stdout
-    (log_info,) = list_eval_logs(log_dir.as_posix())
-    assert read_eval_log(log_info).status == "cancelled"
-
-
-def test_eval_retry_cli_cancelled_run_json_exits_nonzero_without_done(
-    tmp_path: Path,
-) -> None:
-    """`inspect eval-retry --json` emits no `done` record and exits non-zero on cancel."""
-    log_dir = tmp_path / "logs"
-    first = run_eval_cli(
-        [
-            "tests/test_eval_config.py@cancel_cli_task",
-            "--model",
-            "mockllm/model",
-            "--log-dir",
-            log_dir.as_posix(),
-            "--display",
-            "none",
-        ]
+    assert starts == (2 if stage == "before_second" else 1)
+    _assert_cli_interrupted(result, starts)
+    logs = list_eval_logs(retry_dir.as_posix())
+    assert [read_eval_log(log).status for log in logs] == (
+        [] if stage == "before_first" else ["success"]
     )
-    assert first.exit_code != 0
-    (log_info,) = list_eval_logs(log_dir.as_posix())
-    log = read_eval_log(log_info)
-    assert log.status == "cancelled"
-
-    with patch.object(cli_eval, "eval_retry", return_value=[log]):
-        result = run_eval_retry_cli(
-            [
-                log_info.name,
-                "--log-dir",
-                log_dir.as_posix(),
-                "--json",
-            ]
-        )
-
-    assert result.exit_code != 0
-    assert isinstance(result.exception, SystemExit)
-    assert '"event": "done"' not in result.output
-    assert '"event": "done"' not in result.stdout
 
 
 @task

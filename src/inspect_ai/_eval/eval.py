@@ -1268,6 +1268,7 @@ async def _eval_async_inner(
                         **kwargs,
                     )
                 )
+            logs.run_cancelled = queue.run_cancelled
 
             # keep-alive: after the body, park while the control / ACP
             # servers are still up so `inspect ctl` can read state and
@@ -2081,7 +2082,7 @@ async def eval_retry_async(
 
     # eval them in turn
     supplied_model_args = resolve_args(model_args)
-    eval_logs: list[EvalLog] = []
+    eval_logs = EvalLogs()
     for i, eval_log in enumerate(retry_eval_logs):
         # don't start another retry once the caller is cancelled (under trio
         # a Ctrl-C leaves the scope cancelled after the interrupted eval)
@@ -2376,6 +2377,7 @@ async def eval_retry_async(
         # a run-level cancellation (ctrl+c) can end the retry before it writes
         # a log: stop retrying rather than indexing an empty result
         if not retried_logs:
+            eval_logs.run_cancelled = True
             break
         retried_log = retried_logs[0]
 
@@ -2383,7 +2385,8 @@ async def eval_retry_async(
         eval_logs.append(retried_log)
 
         # don't start another retry once this one was cancelled by the run
-        if retried_log.status == "cancelled":
+        if evals_cancelled(retried_logs):
+            eval_logs.run_cancelled = True
             break
 
     # Clean up recovered files only for retries that succeeded. On failure,
@@ -2399,7 +2402,7 @@ async def eval_retry_async(
             except Exception:
                 pass
 
-    return EvalLogs(eval_logs)
+    return eval_logs
 
 
 def eval_init(
@@ -2592,10 +2595,20 @@ def init_eval_display(
     return max_tasks, max_samples
 
 
+def evals_cancelled(logs: list[EvalLog]) -> bool:
+    """Whether the run was interrupted, including before a log was started."""
+    return (isinstance(logs, EvalLogs) and logs.run_cancelled) or any(
+        log.status == "cancelled" for log in logs
+    )
+
+
 # A list of eval logs is returned from eval(). We've already displayed
 # all of the output we need to to though, so we make the return
 # value 'invisible'
 class EvalLogs(list[EvalLog]):
+    run_cancelled: bool = False
+    """Run-level cancellation is independent of individual task outcomes."""
+
     def _ipython_display_(self) -> None:
         pass
 

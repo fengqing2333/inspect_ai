@@ -5457,47 +5457,34 @@ def test_eval_set_run_missing_a_requested_task_is_cancelled(
             )
 
 
-def test_eval_set_cancelled_run_raises_instead_of_reporting_success(
-    tmp_path: Path,
+def test_eval_set_cancelled_after_successful_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cancelled eval-set run stops as an interrupt, not success=True.
-
-    Regression test for #4859: the cancelled task's log is on disk and the
-    inner eval() returns it, so eval_set sees the cancellation rather than
-    reporting success with no results.
-    """
+    """Interruption after the only task wrote success still ends the run."""
     from inspect_ai._util.background import background_task_group
+    from inspect_ai.hooks import _hooks
 
-    @solver
-    def cancel_run() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            tg = background_task_group()
-            assert tg is not None
-            tg.cancel_scope.cancel()
-            await anyio.sleep_forever()
-            return state
+    task_end = _hooks.emit_task_end
 
-        return solve
+    async def interrupt_after_write(*args: Any, **kwargs: Any) -> None:
+        await task_end(*args, **kwargs)
+        tg = background_task_group()
+        assert tg is not None
+        tg.cancel_scope.cancel()
+        await anyio.sleep_forever()
 
-    log_dir = str(tmp_path)
+    monkeypatch.setattr(_hooks, "emit_task_end", interrupt_after_write)
     with pytest.raises(KeyboardInterrupt):
         eval_set(
-            Task(
-                dataset=[Sample(input="x", target="x", id="s1")],
-                solver=cancel_run(),
-                scorer=includes(),
-                name="cancelled_eval_set_task",
-            ),
-            log_dir=log_dir,
+            Task(dataset=[Sample(input="x")], name="completed_task"),
+            log_dir=str(tmp_path),
             model="mockllm/model",
             display="none",
-            retry_attempts=1,
-            retry_wait=0.01,
             ctl_server=False,
         )
 
-    (log_info,) = list_eval_logs(log_dir)
-    assert read_eval_log(log_info.name).status == "cancelled"
+    (log_info,) = list_eval_logs(str(tmp_path))
+    assert read_eval_log(log_info.name).status == "success"
 
 
 def _cancel_queued_through_ctl(target: str, ran: list[str], name: str) -> Task:

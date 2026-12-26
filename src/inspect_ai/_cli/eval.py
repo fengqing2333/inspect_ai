@@ -17,7 +17,8 @@ from pydantic import (
 from typing_extensions import Unpack
 
 from inspect_ai import Epochs, eval, eval_retry
-from inspect_ai._eval.evalset import eval_set, evals_cancelled
+from inspect_ai._eval.eval import evals_cancelled
+from inspect_ai._eval.evalset import eval_set
 from inspect_ai._eval.handoff import (
     LaunchHandoff,
     set_ctl_pointer_armed,
@@ -2456,12 +2457,7 @@ def eval_exec(
 
 
 def _interrupt_on_cancelled(logs: list[EvalLog]) -> list[EvalLog]:
-    """Raise KeyboardInterrupt when the run returned a cancelled log.
-
-    ``eval()`` and ``eval_retry()`` return the cancelled log rather than
-    raising, so the CLI turns it into the interrupt it represents and exits
-    non-zero instead of reporting success.
-    """
+    """Exit non-zero on interruption, even if the run returned only partial logs."""
     if evals_cancelled(logs):
         raise KeyboardInterrupt
     return logs
